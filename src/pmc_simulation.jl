@@ -30,24 +30,17 @@ mutable struct PMCSimulation
     elapsed_time::Float64
 end
 
+# We don't technically require AbstractFockAddress, so the default case assumes start_at is
+# an address.
 function _set_up_starting_vectors(
-    ham, start_at, n_replicas, n_spectral, style, initiator, threading, copy_vectors, minimum_size
+    hamiltonian, start_at::Any, n_replicas, n_spectral,
+    style, initiator, threading, copy_vectors, minimum_size,
 )
-    if start_at isa AbstractMatrix && size(start_at) == (n_replicas, n_spectral)
-        if eltype(start_at) <: AbstractDVec # already dvecs
-            if copy_vectors
-                return SMatrix{n_replicas, n_spectral}(deepcopy(v) for v in start_at)
-            else
-                return SMatrix{n_replicas, n_spectral}(v for v in start_at)
-            end
-        else
-            return SMatrix{n_replicas, n_spectral}(
-                default_starting_vector(sa; style, initiator, threading) for sa in start_at
-            )
-        end
-    elseif n_spectral > 1
-        basis = build_basis(ham, start_at; minimum_size)
-        trunc = BasisSetRepresentation(ham, basis; filter=Returns(false), sizelim=Inf)
+    if n_spectral > 1
+        basis = build_basis(hamiltonian, start_at; minimum_size)
+        trunc = BasisSetRepresentation(
+            hamiltonian, basis; filter=Returns(false), sizelim=Inf
+        )
         vecs = eigvecs(Matrix(trunc))
         if threading
             eigs = [PDVec(zip(basis, 10*vecs[:,i]); style, initiator) for i in 1:n_spectral]
@@ -60,29 +53,75 @@ function _set_up_starting_vectors(
         end
         mat = stack([eigs for _ in 1:n_replicas], dims=1)
         return SMatrix{n_replicas, n_spectral}(mat)
+    else
+        return SMatrix{n_replicas, n_spectral}(
+            default_starting_vector(start_at; style, initiator, threading)
+            for _ in 1:n_replicas
+        )
     end
-    if start_at isa AbstractVector && length(start_at) == n_replicas
-        if eltype(start_at) <: AbstractDVec # already dvecs
-            if copy_vectors
-                return SMatrix{n_replicas, n_spectral}(deepcopy(v) for v in start_at)
-            else
-                return SMatrix{n_replicas, n_spectral}(v for v in start_at)
-            end
+end
+function _set_up_starting_vectors(
+    hamiltonian, start_at::AbstractDVec, n_replicas, n_spectral,
+    style, initiator, threading, copy_vectors, minimum_size,
+)
+    if n_spectral > 1
+        throw(ArgumentError("`n_spectral=$(n_spectral)` but only one starting vector was given. Provide $(n_spectral) vectors or a single address."))
+    elseif n_replicas == 1 && !copy_vectors
+        return SMatrix{n_replicas, 1}(start_at)
+    else
+        return SMatrix{n_replicas, 1}(deepcopy(start_at) for _ in 1:n_replicas)
+    end
+end
+function _set_up_starting_vectors(
+    hamiltonian, start_at::AbstractVector, n_replicas, n_spectral,
+    style, initiator, threading, copy_vectors, minimum_size,
+)
+    if length(start_at) ≠ n_replicas * n_spectral || n_replicas ≠ 1 && n_spectral ≠ 1
+        throw(ArgumentError("$(length(start_at)) addresses given for `(n_replicas, n_spectral) = $((n_replicas, n_spectral))`"))
+    else
+        return SMatrix{n_replicas, n_spectral}(
+            default_starting_vector(sa; style, initiator, threading) for sa in start_at
+        )
+    end
+end
+function _set_up_starting_vectors(
+    hamiltonian, start_at::AbstractVector{<:AbstractDVec}, n_replicas, n_spectral,
+    style, initiator, threading, copy_vectors, minimum_size,
+)
+    if length(start_at) ≠ n_replicas * n_spectral || n_replicas ≠ 1 && n_spectral ≠ 1
+        throw(ArgumentError("$(length(start_at)) vectors given for `(n_replicas, n_spectral) = $((n_replicas, n_spectral))`"))
+    else
+        if copy_vectors
+            return SMatrix{n_replicas, n_spectral}(deepcopy(v) for v in start_at)
         else
-            return SMatrix{n_replicas, n_spectral}(
-                default_starting_vector(sa; style, initiator, threading) for sa in start_at
-            )
-        end
-    elseif start_at isa AbstractDVec
-        if n_replicas == 1 && !copy_vectors
-            return SMatrix{n_replicas, n_spectral}(start_at)
-        else
-            return SMatrix{n_replicas, n_spectral}(deepcopy(start_at) for _ in 1:n_replicas)
+            return SMatrix{n_replicas, n_spectral}(v for v in start_at)
         end
     end
-    return SMatrix{n_replicas, n_spectral}(
-        default_starting_vector(start_at; style, initiator, threading) for _ in 1:n_replicas
-    )
+end
+function _set_up_starting_vectors(
+    hamiltonian, start_at::AbstractMatrix, n_replicas, n_spectral,
+    style, initiator, threading, copy_vectors, minimum_size,
+)
+    if size(start_at) ≠ (n_replicas, n_spectral)
+        throw(ArgumentError("Array of $(size(start_at)) addresses given for `(n_replicas, n_spectral) = $((n_replicas, n_spectral))`"))
+    else
+        return SMatrix{n_replicas, n_spectral}(
+            default_starting_vector(sa; style, initiator, threading) for sa in start_at
+        )
+    end
+end
+function _set_up_starting_vectors(
+    hamiltonian, start_at::AbstractMatrix{<:AbstractDVec}, n_replicas, n_spectral,
+    style, initiator, threading, copy_vectors, minimum_size,
+)
+    if size(start_at) ≠ (n_replicas, n_spectral)
+        throw(ArgumentError("The size of `start_at` $(size(start_at)) does not match `(n_replicas, n_spectral) = $((n_replicas, n_spectral))`"))
+    end
+    if copy_vectors
+        return SMatrix{n_replicas, n_spectral}(deepcopy(v) for v in start_at)
+    else
+        return SMatrix{n_replicas, n_spectral}(start_at)
+    end
 end
 
 function PMCSimulation(problem::ProjectorMonteCarloProblem; copy_vectors=true)
@@ -99,8 +138,9 @@ function PMCSimulation(problem::ProjectorMonteCarloProblem; copy_vectors=true)
 
     # seed the random number generator
     if !isnothing(random_seed)
-        Random.seed!(random_seed + hash(mpi_rank()))
+        mpi_seed!(random_seed)
     end
+    first_rand = isnothing(random_seed) ? nothing : rand(UInt)
 
     start_at = isnothing(start_at) ? starting_address(hamiltonian) : start_at
     vectors = _set_up_starting_vectors(
@@ -159,13 +199,22 @@ function PMCSimulation(problem::ProjectorMonteCarloProblem; copy_vectors=true)
     )
     report = Report()
     report_default_metadata!(report, state)
-    report_metadata!(report, metadata) # add user metadata
+    metadata!(report, metadata) # add user metadata
+    metadata!(report, "random_seed", random_seed) # reproducibility support
+    metadata!(report, "first_rand", first_rand)
+    metadata!(report, "threading", threading)
+    metadata!(report, "hash(1)", hash(1))
 
     # Sanity checks.
     @assert allequal(i->state[i].algorithm, n_replicas * n_spectral) &&
         first(state).algorithm == algorithm
     @assert allequal(i -> state[i].hamiltonian, n_replicas * n_spectral) &&
         first(state).hamiltonian == hamiltonian
+    @assert if eltype(state_vectors(state)) <: PDVec
+        any(x -> length(x.segments) > 1, state_vectors(state)) === threading
+    else
+        threading === false
+    end "threading must be true if any starting vector has multiple segments, and false otherwise."
 
     return PMCSimulation(
         problem, state, report, false, false, false, "", 0.0
@@ -191,11 +240,11 @@ num_overlaps(sm::PMCSimulation) = num_overlaps(sm.state)
 function report_simulation_status_metadata!(report::Report, sm::PMCSimulation)
     @unpack modified, aborted, success, message, elapsed_time = sm
 
-    report_metadata!(report, "modified", modified)
-    report_metadata!(report, "aborted", aborted)
-    report_metadata!(report, "success", success)
-    report_metadata!(report, "message", message)
-    report_metadata!(report, "elapsed_time", elapsed_time)
+    metadata!(report, "modified", modified)
+    metadata!(report, "aborted", aborted)
+    metadata!(report, "success", success)
+    metadata!(report, "message", message)
+    metadata!(report, "elapsed_time", elapsed_time)
     return report
 end
 
@@ -362,7 +411,7 @@ function CommonSolve.solve!(sm::PMCSimulation;
     if !isnothing(last_step)
         state = sm.state
         sm.state = @set state.simulation_plan.last_step = last_step
-        report_metadata!(sm.report, "laststep", last_step)
+        metadata!(sm.report, "laststep", last_step)
         reset_flags = true
     end
     if !isnothing(wall_time)
@@ -400,8 +449,8 @@ function CommonSolve.solve!(sm::PMCSimulation;
         empty!(report)
         report_default_metadata!(report, sm.state)
     end
-    isnothing(metadata) || report_metadata!(report, metadata) # add user metadata
-    isnothing(display_name) || report_metadata!(report, "display_name", display_name)
+    isnothing(metadata) || metadata!(report, metadata) # add user metadata
+    isnothing(display_name) || metadata!(report, "display_name", display_name)
 
     @unpack simulation_plan, step, reporting_strategy = sm.state
 
@@ -430,7 +479,7 @@ function CommonSolve.solve!(sm::PMCSimulation;
 
     starting_time = time() + sm.elapsed_time # simulation time accumulates
     update_steps = max((last_step - initial_step) ÷ 200, 100) # log often but not too often
-    name = get_metadata(sm.report, "display_name")
+    name = DataAPI.metadata(sm.report, "display_name")
 
     @withprogress name = while !sm.aborted && !sm.success
         if time() - starting_time > simulation_plan.wall_time
@@ -448,5 +497,22 @@ function CommonSolve.solve!(sm::PMCSimulation;
     sm.elapsed_time = time() - starting_time
     report_simulation_status_metadata!(report, sm) # potentially overwrite values
     finalize_report!(reporting_strategy, report)
+    return sm
+end
+
+# Metadata support for DataAPI
+DataAPI.metadatasupport(::Type{PMCSimulation}) = DataAPI.metadatasupport(Report)
+DataAPI.metadata(sm::PMCSimulation, args...) = DataAPI.metadata(sm.report, args...)
+DataAPI.metadatakeys(sm::PMCSimulation) = DataAPI.metadatakeys(sm.report)
+function DataAPI.metadata!(sm::PMCSimulation, args...; kwargs...)
+    DataAPI.metadata!(sm.report, args...; kwargs...)
+    return sm
+end
+function DataAPI.deletemetadata!(sm::PMCSimulation, key)
+    DataAPI.deletemetadata!(sm.report, key)
+    return sm
+end
+function DataAPI.emptymetadata!(sm::PMCSimulation)
+    DataAPI.emptymetadata!(sm.report)
     return sm
 end

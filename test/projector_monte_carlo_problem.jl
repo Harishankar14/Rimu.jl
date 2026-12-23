@@ -2,7 +2,7 @@ using Rimu
 using Test, Suppressor
 import Random
 
-using Rimu: is_finalized
+using Rimu: is_finalized, metadatasupport
 using Rimu.DictVectors: FrozenDVec
 using OrderedCollections: freeze
 
@@ -17,7 +17,7 @@ using OrderedCollections: freeze
 
     simulation = init(p)
     @test simulation.hamiltonian == h
-    @test only(state_vectors(simulation)) isa PDVec
+    @test only(state_vectors(simulation)) isa (p.threading ? PDVec : DVec)
     sp = only(simulation.state).shift_parameters
     @test sp.shift == diagonal_element(h, starting_address(h))
     @test sp.pnorm == walkernumber(only(state_vectors(simulation)))
@@ -56,6 +56,10 @@ using OrderedCollections: freeze
     @test state_vectors(sm)[1] == dv
     @test ProjectorMonteCarloProblem(h; shift=2).initial_shift_parameters.shift == 2
 
+    # threading overrides
+    @test_logs (:warn, Regex("(threading)")) p = ProjectorMonteCarloProblem(h; start_at=dv, threading=true)
+    @test p.threading == false
+
     # passing PDVec to ProjectorMonteCarloProblem
     dv = PDVec(starting_address(h)=>3; style=IsDynamicSemistochastic())
     p = ProjectorMonteCarloProblem(h; n_replicas=3, start_at=dv)
@@ -63,6 +67,12 @@ using OrderedCollections: freeze
     @test first(state_vectors(sm)) == dv
     @test first(state_vectors(sm)) !== dv
     @test first(sm.state).pv !== dv
+
+    # threading overrides
+    if Threads.nthreads() > 1
+        @test_logs (:warn, Regex("(threading)")) p = ProjectorMonteCarloProblem(h; start_at=dv, threading=false)
+        @test p.threading == true
+    end
 
     # copy_vectors = false
     dv1 = deepcopy(dv)
@@ -73,6 +83,14 @@ using OrderedCollections: freeze
     @test state_vectors(sm)[2] === dv2
     @test_throws BoundsError sm.state.spectral_states[3]
 
+    # reproducibility support
+    sim1 = solve(p)
+    sim2 = solve(p)
+    @test metadata(sim1, "random_seed") == metadata(sim2, "random_seed") == string(p.random_seed)
+    @test metadata(sim1, "first_rand") == metadata(sim2, "first_rand")
+    @test metadata(sim1, "threading") == metadata(sim2, "threading") == string(p.threading)
+    @test metadata(sim1, "hash(1)") == metadata(sim2, "hash(1)") == string(hash(1))
+    @test state_vectors(sim1) == state_vectors(sim2)
 end
 
 @testset "PMCSimulation" begin
@@ -101,6 +119,16 @@ end
         )
         @test startswith(sprint(show, state_vectors(sm)), "2×1 Rimu.StateVectors")
         @test num_overlaps(sm) == num_overlaps(p) == num_overlaps(sm.state)
+        @test metadatasupport(typeof(sm)) == (read=true, write=true)
+        @test metadata(sm, "Rimu.PACKAGE_VERSION") == string(pkgversion(Rimu))
+        @test metadata(sm) === metadata(sm.report)
+        @test metadatakeys(sm) == keys(sm.report.meta)
+        @test metadata!(sm, "test_key", 123) === sm
+        @test metadata(sm, "test_key") == "123"
+        @test deletemetadata!(sm, "test_key") === sm
+        @test isnothing(metadata(sm, "test_key", nothing))
+        @test emptymetadata!(sm) === sm
+        @test isempty(keys(sm.report.meta))
     end
 
     @testset "Default DVec" begin
@@ -111,7 +139,7 @@ end
         @test StochasticStyle(only(state_vectors(sm))) isa IsDynamicSemistochastic
 
         sm = init(ProjectorMonteCarloProblem(H; threading=true))
-        @test only(state_vectors(sm)) isa PDVec
+        @test only(state_vectors(sm)) isa (sm.problem.threading ? PDVec : DVec)
         @test StochasticStyle(only(state_vectors(sm))) isa IsDynamicSemistochastic
 
         sm = init(ProjectorMonteCarloProblem(H; threading=false, initiator=true))
@@ -228,7 +256,7 @@ using Rimu: num_replicas, num_spectral_states
     @test sm.state.step[] == 100
     solve!(sm; last_step=200)
     @test sm.state.step[] == 200
-    @test sm.success == true == parse(Bool, (Rimu.get_metadata(sm.report, "success")))
+    @test sm.success == true == parse(Bool, (metadata(sm.report, "success")))
 
     # time out
     p = ProjectorMonteCarloProblem(h; last_step=500, wall_time=1e-3)
@@ -253,8 +281,8 @@ using Rimu: num_replicas, num_spectral_states
     @test sm.success == true
     @test sm.state.step[] == 600
     @test size(sm.df)[1] == 100 # the report was emptied
-    @test parse(Int, Rimu.get_metadata(sm.report, "test")) == 1
-    @test Rimu.get_metadata(sm.report, "post_step_strategy") == "(Rimu.Timer(),)"
+    @test parse(Int, metadata(sm.report, "test")) == 1
+    @test metadata(sm.report, "post_step_strategy") == "(Rimu.Timer(),)"
 
     # continue simulation and change replica strategy
     @test_throws ArgumentError solve!(sm; replica_strategy = NoStats(3))
@@ -296,6 +324,114 @@ using Rimu: num_replicas, num_spectral_states
     end
 end
 
+@testset "start_at" begin
+    ham = HubbardReal1D(BoseFS(1,1,1,1,1))
+    a, b, c = BoseFS(1,1,1,1,1), BoseFS(2,0,1,1,1), BoseFS(0,2,1,1,1)
+    dv(addr) = DVec(addr => 1.0)
+    problem(start_at; kwargs...) = ProjectorMonteCarloProblem(
+        ham; start_at, threading=false, last_step=10, kwargs...
+    )
+
+    @testset "single address" begin
+        sm = init(problem(a; n_replicas=2))
+        vecs = state_vectors(sm)
+        @test size(vecs) == (2, 1)
+        @test all(v -> v isa DVec && v[a] == 10 && length(v) == 1, vecs)
+
+        # truncated diagonalisation for spectral states
+        sm = init(problem(a; n_replicas=2, n_spectral=3))
+        vecs = state_vectors(sm)
+        @test size(vecs) == (2, 3)
+        @test vecs[1, :] == vecs[2, :]
+        for i in 1:3, j in i+1:3
+            @test abs(dot(vecs[1, i], vecs[1, j])) < 1e-8 * norm(vecs[1, i]) * norm(vecs[1, j])
+        end
+        @test solve!(sm).success[]
+    end
+
+    @testset "single vector" begin
+        v = dv(b)
+        sm = init(problem(v); copy_vectors=false)
+        @test only(state_vectors(sm)) === v
+        sm = init(problem(v))
+        @test only(state_vectors(sm)) == v
+        @test only(state_vectors(sm)) !== v
+
+        sm = init(problem(v; n_replicas=2); copy_vectors=false)
+        vecs = state_vectors(sm)
+        @test size(vecs) == (2, 1)
+        @test vecs[1] == vecs[2] == v
+        @test vecs[1] !== vecs[2] && vecs[1] !== v
+
+        @test_throws ArgumentError init(problem(v; n_spectral=2))
+    end
+
+    @testset "vector of addresses" begin
+        sm = init(problem([a, b]; n_replicas=2))
+        vecs = state_vectors(sm)
+        @test size(vecs) == (2, 1)
+        @test vecs[1][a] == 10 && vecs[2][b] == 10
+
+        sm = init(problem([a, b, c]; n_spectral=3))
+        vecs = state_vectors(sm)
+        @test size(vecs) == (1, 3)
+        @test vecs[1, 1][a] == 10 && vecs[1, 2][b] == 10 && vecs[1, 3][c] == 10
+        @test solve!(sm).success[]
+
+        @test_throws ArgumentError init(problem([a, b]; n_replicas=3))
+        @test_throws ArgumentError init(problem([a, b]; n_spectral=3))
+        # vectors are only allowed when n_replicas == 1 or n_spectral == 1
+        @test_throws ArgumentError init(problem([a, b, c, a]; n_replicas=2, n_spectral=2))
+    end
+
+    @testset "matrix of addresses" begin
+        start_at = [a b c; c b a]
+        sm = init(problem(start_at; n_replicas=2, n_spectral=3))
+        vecs = state_vectors(sm)
+        @test size(vecs) == (2, 3)
+        @test all(i -> vecs[i][start_at[i]] == 10, eachindex(start_at))
+        @test solve!(sm).success[]
+
+        @test_throws ArgumentError init(problem(start_at; n_replicas=3, n_spectral=2))
+        @test_throws ArgumentError init(problem(start_at; n_replicas=2))
+    end
+
+    @testset "vector of vectors" begin
+        start_at = [dv(a), dv(b)]
+        sm = init(problem(start_at; n_replicas=2))
+        @test vec(state_vectors(sm)) == start_at
+        @test all(state_vectors(sm) .!== start_at)
+        sm = init(problem(start_at; n_replicas=2); copy_vectors=false)
+        @test all(state_vectors(sm) .=== start_at)
+
+        start_at = [dv(a), dv(b), dv(c)]
+        sm = init(problem(start_at; n_spectral=3))
+        vecs = state_vectors(sm)
+        @test size(vecs) == (1, 3)
+        @test vec(vecs) == start_at
+        @test solve!(sm).success[]
+
+        @test_throws ArgumentError init(problem([dv(a), dv(b)]; n_replicas=3))
+        @test_throws ArgumentError init(problem([dv(a), dv(b)]; n_spectral=3))
+        @test_throws ArgumentError init(
+            problem([dv(a), dv(b), dv(c), dv(a)]; n_replicas=2, n_spectral=2)
+        )
+    end
+
+    @testset "matrix of vectors" begin
+        start_at = [dv(a) dv(b) dv(c); dv(c) dv(b) dv(a)]
+        sm = init(problem(start_at; n_replicas=2, n_spectral=3))
+        @test state_vectors(sm) == start_at
+        @test all(state_vectors(sm) .!== start_at)
+        sm = init(problem(start_at; n_replicas=2, n_spectral=3); copy_vectors=false)
+        @test all(state_vectors(sm) .=== start_at)
+        @test solve!(sm).success[]
+
+        @test_throws ArgumentError init(problem(start_at; n_replicas=3, n_spectral=2))
+        @test_throws ArgumentError init(problem([dv(a) dv(b)]; n_replicas=2))
+    end
+end
+
 @testset "Dead population" begin
     address = BoseFS{5,2}((2, 3))
     H = HubbardReal1D(address; u=20)
@@ -307,7 +443,7 @@ end
     @test sim.aborted == true
     @test sim.success == false
     @test sim.modified == true
-    @test sim.message == "Aborted in step 5."
+    @test startswith(sim.message, "Aborted in step")
     @test size(sim.df, 1) < 100
 
     # population does not die with sensible default shift
@@ -317,6 +453,8 @@ end
     @test sim.success == true
     @test sim.modified == true
     @test size(sim.df, 1) == 100
+    @test :annihilations in propertynames(sim.df)
+    @test all(sim.df.annihilations .>= 0)
 
     # Populations in replicas are dead.
     p = ProjectorMonteCarloProblem(
@@ -327,8 +465,9 @@ end
     @test sim.aborted == true
     @test sim.success == false
     @test sim.modified == true
-    @test sim.message == "Aborted in step 3."
+    @test startswith(sim.message, "Aborted in step")
     @test size(sim.df, 1) < 100
+    @test :annihilations_r1s1 in propertynames(sim.df)
 end
 
 @testset "max_length" begin
@@ -344,7 +483,7 @@ end
     @test sm.modified == true
     @test sm.success == false
     @test sm.aborted == true
-    @test sm.message == "Aborted in step 6."
+    @test startswith(sm.message, "Aborted in step")
     @test is_finalized(sm.report) == true
     @test @suppress_err step!(sm) === sm # no effect, aborted
 
@@ -366,4 +505,147 @@ end
     @test p.algorithm.shift_strategy.target_walkers == 100
     @test p.max_length == 200
     @test p.simulation_plan.wall_time == 23
+end
+
+using Rimu: DoubleLogProjected, DoubleLogSumUpdate
+@testset "shift strategies" begin
+    h = HubbardReal1D(BoseFS(1, 3))
+
+    # DoubleLogUpdate
+    shift_strategy = DoubleLogUpdate(target_walkers=100)
+    @test eval(Meta.parse(repr(shift_strategy))) == shift_strategy
+
+    p = ProjectorMonteCarloProblem(h;
+        shift_strategy, last_step=200, random_seed=7
+    )
+    @test p.algorithm.shift_strategy isa DoubleLogUpdate
+    @test p.algorithm.shift_strategy.target_walkers == 100
+    df = DataFrame(solve(p))
+    @test size(df, 1) == 200
+    @test 95 < df.norm[end] < 105
+    @test :annihilations ∉ propertynames(df)
+
+    # DontUpdate
+    shift_strategy = DontUpdate(target_walkers=100)
+    @test eval(Meta.parse(repr(shift_strategy))) == shift_strategy
+    p = ProjectorMonteCarloProblem(h;
+        shift_strategy, last_step=200, random_seed=7
+    )
+    @test p.algorithm.shift_strategy isa DontUpdate
+    @test p.algorithm.shift_strategy.target_walkers == 100
+    sim = solve(p)
+    df = DataFrame(sim)
+    @test size(df, 1) < 50
+    @test 90 < df.norm[end] < 110
+    @test only(sim.state).shift_parameters.pnorm == df.norm[end]
+
+    # LogUpdate
+    shift_strategy = LogUpdate(0.1)
+    @test eval(Meta.parse(repr(shift_strategy))) == shift_strategy
+    dv = DVec(BoseFS(1, 3) => 100; style=IsDynamicSemistochastic(; diagonal_stats=true))
+    p = ProjectorMonteCarloProblem(h;
+        start_at=dv,
+        shift_strategy, last_step=200, random_seed=7
+    )
+    @test p.algorithm.shift_strategy isa LogUpdate
+    sim = solve(p)
+    @test sim.success == true
+    df = DataFrame(sim)
+    @test size(df, 1) == 200
+    @test 200 < df.norm[end]
+    @test :annihilations in propertynames(df)
+
+    # LogUpdateAfterTargetWalkers
+    shift_strategy = LogUpdateAfterTargetWalkers(; target_walkers=100)
+    @test eval(Meta.parse(repr(shift_strategy))) == shift_strategy
+    p = ProjectorMonteCarloProblem(h;
+        shift_strategy, last_step=200, random_seed=7
+    )
+    sim = solve(p)
+    @test sim.success == true
+    df = DataFrame(sim)
+    @test size(df, 1) == 200
+    @test 200 < df.norm[end] < 300
+
+    # DoubleLogUpdateAfterTargetWalkers
+    shift_strategy = DoubleLogUpdateAfterTargetWalkers(; target_walkers=100)
+    @test eval(Meta.parse(repr(shift_strategy))) == shift_strategy
+    p = ProjectorMonteCarloProblem(h;
+        shift_strategy, last_step=200, random_seed=7
+    )
+    sim = solve(p)
+    @test sim.success == true
+    df = DataFrame(sim)
+    @test size(df, 1) == 200
+    @test 95 < df.norm[end] < 105
+
+    # DoubleLogSumUpdate
+    shift_strategy = Rimu.DoubleLogSumUpdate(; target_walkers=100, α=0.1)
+    @test eval(Meta.parse(repr(shift_strategy))) == shift_strategy
+    p = ProjectorMonteCarloProblem(h;
+        shift_strategy, last_step=200, random_seed=7
+    )
+    sim = solve(p)
+    @test sim.success == true
+    df = DataFrame(sim)
+    @test size(df, 1) == 200
+    @test 95 < df.norm[end] < 105
+
+    # DoubleLogProjected
+    shift_strategy = Rimu.DoubleLogProjected(; target=100, projector=Norm2Projector())
+    @test eval(Meta.parse(repr(shift_strategy))) == shift_strategy
+    p = ProjectorMonteCarloProblem(h;
+        shift_strategy, last_step=200, random_seed=7
+    )
+    sim = solve(p)
+    @test sim.success == true
+    df = DataFrame(sim)
+    @test size(df, 1) == 200
+    @test 195 < df.norm[end] < 205
+    @test 95 < norm(state_vectors(sim), 2) < 105
+end
+
+@testset "Initiators" begin
+    h = HubbardReal1D(near_uniform(BoseFS{5,10}))
+    exact = solve(ExactDiagonalizationProblem(h)).values[1]
+    # -9.243675114393374
+
+    # SimpleInitiator
+    p = ProjectorMonteCarloProblem(h;
+        initiator=SimpleInitiator(2),
+        style=IsDeterministic(), target_walkers=100, last_step=500, random_seed=7
+    )
+    sim = solve(p)
+    @test sim.success == true
+    df = DataFrame(sim)
+    vals_above_threshold = sum(x -> x > 2, values(state_vectors(sim)[1])) # 11
+    @test 9 < vals_above_threshold < 13
+    res_simple = mean(df.shift[300:end]) # -3.8322529030118884
+    @test res_simple > exact
+
+    # Initiator
+    p = ProjectorMonteCarloProblem(h;
+        initiator=Initiator(2),
+        style=IsDeterministic(), target_walkers=100, last_step=500, random_seed=7
+    )
+    sim = solve(p)
+    @test sim.success == true
+    df = DataFrame(sim)
+    vals_above_threshold = sum(x -> x > 2, values(state_vectors(sim)[1])) # 11
+    @test 9 < vals_above_threshold < 13
+    res_initiator = mean(df.shift[300:end]) # -5.636368431774439
+    @test res_simple > res_initiator > exact
+
+    # CoherentInitiator
+    p = ProjectorMonteCarloProblem(h;
+        initiator=CoherentInitiator(2),
+        style=IsDeterministic(), target_walkers=100, last_step=500, random_seed=7
+    )
+    sim = solve(p)
+    @test sim.success == true
+    df = DataFrame(sim)
+    vals_above_threshold = sum(x -> x > 2, values(state_vectors(sim)[1])) # 11
+    @test 9 < vals_above_threshold < 13
+    res_coherent = mean(df.shift[300:end]) # -5.636368431774439
+    @test res_coherent ≈ res_initiator
 end
