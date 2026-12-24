@@ -256,14 +256,19 @@ function default_starting_vector(fdv::Union{FrozenDVec,Pair};
     style = IsDynamicSemistochastic(),
     threading = nothing,
     initiator = NonInitiator(),
+    communicator = nothing,
 )
     threading === nothing && (threading = Threads.nthreads() > 1)
-    return _setup_dvec(fdv, style, initiator, threading)
+    return _setup_dvec(fdv, style, initiator, threading, communicator)
 end
 
-function _setup_dvec(fdv::Union{FrozenDVec,Pair}, style, initiator, threading)
+function _setup_dvec(
+    fdv::Union{FrozenDVec,Pair}, style, initiator, threading, communicator=nothing
+)
     # we are allocating new memory
-    if threading
+    if !isnothing(communicator)
+        return PDVec(fdv; style, initiator, communicator)
+    elseif threading
         return PDVec(fdv; style, initiator)
     end
     if initiator isa NonInitiator

@@ -48,6 +48,9 @@ the [`FCIQMC`](@ref) algorithm.
   [MPI](https://juliaparallel.org/MPI.jl/latest/) if available. Set to
   `true` to force [`PDVec`](@ref) for the starting vector, `false` for serial computation;
   may be overridden by `start_at`.
+- `load_balancer = nothing`: Enable active MPI load balancing when using [`PDVec`](@ref)
+  state vectors. Pass `true` (for default [`LoadBalancer`](@ref) settings) or a custom
+  [`LoadBalancer`](@ref) instance.
 - `reporting_strategy = ReportDFAndInfo()`: How and when to report results, see
   [`ReportingStrategy`](@ref).
 - `post_step_strategy = ()`: Extract observables (e.g.
@@ -188,6 +191,7 @@ struct ProjectorMonteCarloProblem{N,S} # is not type stable but does not matter
     metadata::LittleDict{String,String} # user-supplied metadata + display_name
     random_seed::Union{Nothing,UInt64}
     minimum_size::Int
+    load_balancer::Union{Nothing,LoadBalancer}
 end
 
 function Base.show(io::IO, p::ProjectorMonteCarloProblem)
@@ -206,6 +210,7 @@ function Base.show(io::IO, p::ProjectorMonteCarloProblem)
     println(io, "  spectral_strategy = ", p.spectral_strategy)
     println(io, "  max_length = ", p.max_length)
     println(io, "  metadata = ", p.metadata)
+    isnothing(p.load_balancer) || println(io, "  load_balancer = ", p.load_balancer)
     print(io, "  random_seed = ", p.random_seed)
 end
 
@@ -242,7 +247,8 @@ function ProjectorMonteCarloProblem(
     maxlength = nothing, # deprecated
     metadata = nothing,
     display_name = "PMCSimulation",
-    random_seed = true
+    random_seed = true,
+    load_balancer = nothing,
 )
     if !isnothing(walltime)
         @warn "The keyword argument `walltime` is deprecated. Use `wall_time` instead."
@@ -281,6 +287,16 @@ function ProjectorMonteCarloProblem(
         initiator = initiator ? Initiator() : NonInitiator()
     end
 
+    if load_balancer === false || isnothing(load_balancer)
+        lb = nothing
+    elseif load_balancer === true
+        lb = LoadBalancer()
+    elseif load_balancer isa LoadBalancer
+        lb = load_balancer
+    else
+        throw(ArgumentError("`load_balancer` must be `nothing`, a `Bool`, or a `LoadBalancer`, got $load_balancer"))
+    end
+
     if Threads.nthreads() == 1
         if threading === true
             @warn "Only one thread is available, overriding the threading setting."
@@ -295,15 +311,22 @@ function ProjectorMonteCarloProblem(
         end
         threading = true
     elseif (start_at isa AbstractDVec || eltype(start_at) <: AbstractDVec)
-        if threading === true
-            @warn "Starting vector(s) are not PDVecs, overriding the threading setting."
+        if !isnothing(lb) && Threads.nthreads() > 1 && !(
+            (start_at isa PDVec && length(start_at.segments) == 1) ||
+            (eltype(start_at) <: PDVec && all(x -> length(x.segments) == 1, start_at))
+        )
+            threading = true
+        else
+            if threading === true
+                @warn "Starting vector(s) are not PDVecs, overriding the threading setting."
+            end
+            threading = false
         end
-        threading = false
     end
 
     if isnothing(threading)
         s_strat = algorithm.shift_strategy
-        if !hasfield(typeof(s_strat), :target_walkers) || abs(s_strat.target_walkers) > 1_000
+        if !isnothing(lb) || !hasfield(typeof(s_strat), :target_walkers) || abs(s_strat.target_walkers) > 1_000
             threading = Threads.nthreads() > 1
         else
             threading = false
@@ -373,7 +396,8 @@ function ProjectorMonteCarloProblem(
         max_length,
         metadata,
         random_seed,
-        minimum_size
+        minimum_size,
+        lb,
     )
 end
 

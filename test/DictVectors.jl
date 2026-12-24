@@ -517,46 +517,174 @@ end
     @test inner(fdv, dv) ≈ norm(dv, 2)^2
 end
 
-@testset "LoadBalancedCommunicator" begin
-    # Test basic construction
-    @testset "construction" begin
+@testset "LoadBalancedCommunicator and LoadBalancer" begin
+    @testset "configuration and strategies" begin
+        lb_default = LoadBalancer()
+        @test lb_default.imbalance_threshold == 0.10
+        @test lb_default.check_frequency == 100
+        @test lb_default.buckets_per_rank == 64
+        @test lb_default.load_metric === :walkers
+        @test lb_default.strategy isa GlobalGreedyBalance
+
+        lb_custom = LoadBalancer(
+            imbalance_threshold=0.05,
+            check_frequency=25,
+            buckets_per_rank=32,
+            load_metric=:work_time,
+            strategy=AgentDiffusiveBalance(damping=0.4, topology_aware=true),
+            min_walkers_per_rank=4,
+        )
+        @test lb_custom.imbalance_threshold == 0.05
+        @test lb_custom.check_frequency == 25
+        @test lb_custom.buckets_per_rank == 32
+        @test lb_custom.load_metric === :work_time
+        @test lb_custom.strategy isa AgentDiffusiveBalance
+        @test lb_custom.strategy.damping == 0.4
+        @test occursin("LoadBalancer(", sprint(show, lb_custom))
+
+        # Legacy `variance_threshold` keyword compatibility
+        lb_legacy = LoadBalancer(variance_threshold=1.5, check_frequency=50)
+        @test lb_legacy.imbalance_threshold == 0.10
+        @test lb_legacy.check_frequency == 50
+
+        @test_throws ArgumentError LoadBalancer(imbalance_threshold=-0.1)
+        @test_throws ArgumentError LoadBalancer(check_frequency=0)
+        @test_throws ArgumentError LoadBalancer(buckets_per_rank=0)
+        @test_throws ArgumentError LoadBalancer(load_metric=:invalid)
+        @test_throws ArgumentError GlobalGreedyBalance(empty_bucket_prior=1.5)
+        @test_throws ArgumentError GlobalGreedyBalance(target_tolerance=1.0)
+        @test_throws ArgumentError AgentDiffusiveBalance(damping=0.0)
+
         addr = BoseFS(1,1,1,1,1)
         comm = LoadBalancedCommunicator{typeof(addr), Float64}(
-            variance_threshold=1.5,
-            check_frequency=100
+            imbalance_threshold=0.08,
+            check_frequency=40,
+            transport=:pointtopoint,
+            report=true,
         )
-        
         @test mpi_rank(comm) == 0
         @test mpi_size(comm) == 1
-        @test comm.load_balancer.variance_threshold == 1.5
-        @test comm.load_balancer.check_frequency == 100
+        @test comm.load_balancer.imbalance_threshold == 0.08
+        @test comm.load_balancer.check_frequency == 40
+        @test comm.transport === :pointtopoint
+        @test comm.report == true
+        @test occursin("LoadBalancedCommunicator", sprint(show, comm))
+        @test_throws ArgumentError LoadBalancedCommunicator{typeof(addr), Float64}(transport=:invalid)
     end
-    
-    # Test it works with PDVec
-    @testset "PDVec integration" begin
+
+    @testset "partition table and rebalancing algorithms" begin
+        pt4 = Rimu.DictVectors.initial_partition_table(4, 16)
+        @test pt4.num_buckets == 64
+        @test all(count(==(Int32(r)), pt4.bucket_to_rank) == 16 for r in 0:3)
+
+        # Verify intra-bucket local segment distribution across threads
         addr = BoseFS(1,1,1,1,1)
-        comm = LoadBalancedCommunicator{typeof(addr), Float64}()
-        
-        pdvec = PDVec(addr => 1.0; communicator=comm)
-        @test pdvec.communicator isa LoadBalancedCommunicator
-        @test length(pdvec) == 1
-        @test pdvec[addr] == 1.0
+        r, s = Rimu.DictVectors.target_rank_and_segment(pt4, addr, 4)
+        @test 0 ≤ r ≤ 3
+        @test 1 ≤ s ≤ 4
+
+        # Verify symmetric topology-aware agent neighbor graph
+        nodes = Int32[0, 0, 1, 1, 2, 2]
+        graphs = [Rimu.DictVectors.build_agent_neighbors(rk, 6, nodes, true) for rk in 0:5]
+        for u in 0:5
+            @test u ∉ graphs[u + 1]
+            # Intra-node peer appears first
+            intra_peer = iseven(u) ? u + 1 : u - 1
+            @test first(graphs[u + 1]) == intra_peer
+            for v in graphs[u + 1]
+                @test u ∈ graphs[v + 1]
+            end
+        end
+
+        # Verify GlobalGreedyBalance reduces heavy rank-0 overload and prefers same-node peer
+        loads = zeros(Float64, 64)
+        # Put heavy load in rank 0's buckets (1:16), light load elsewhere
+        for b in 1:16
+            loads[b] = 20.0
+        end
+        for b in 17:64
+            loads[b] = 1.0
+        end
+        rank_nodes4 = Int32[0, 0, 1, 1]
+        graphs4 = [Rimu.DictVectors.build_agent_neighbors(rk, 4, rank_nodes4, true) for rk in 0:3]
+        lb_greedy = LoadBalancer(imbalance_threshold=0.05, strategy=GlobalGreedyBalance(topology_aware=true))
+
+        before_loads = Rimu.DictVectors.aggregate_rank_loads(pt4.bucket_to_rank, loads, 4)
+        imb_before = Rimu.DictVectors.compute_imbalance(before_loads)
+        @test imb_before > 2.0
+
+        new_owners, imb_reported = Rimu.DictVectors.compute_rebalanced_owners(
+            lb_greedy.strategy, lb_greedy, pt4, loads, rank_nodes4, graphs4
+        )
+        @test imb_reported ≈ imb_before
+        @test !isnothing(new_owners)
+        after_loads = Rimu.DictVectors.aggregate_rank_loads(new_owners, loads, 4)
+        imb_after = Rimu.DictVectors.compute_imbalance(after_loads)
+        @test imb_after < 0.15
+        # Same-node rank 1 should have received buckets from rank 0 first
+        @test count(b -> pt4.bucket_to_rank[b] == 0 && new_owners[b] == 1, 1:64) > 0
+
+        # Verify AgentDiffusiveBalance only transfers along agent graph edges and converges
+        lb_agent = LoadBalancer(imbalance_threshold=0.05, strategy=AgentDiffusiveBalance(damping=0.6))
+        pt_cur = pt4
+        imb_prev = imb_before
+        l2_prev = sum((before_loads .- mean(before_loads)) .^ 2)
+        for epoch in 1:8
+            owners_next, _ = Rimu.DictVectors.compute_rebalanced_owners(
+                lb_agent.strategy, lb_agent, pt_cur, loads, rank_nodes4, graphs4
+            )
+            isnothing(owners_next) && break
+            for b in 1:64
+                u = Int(pt_cur.bucket_to_rank[b])
+                v = Int(owners_next[b])
+                if u != v
+                    @test v ∈ graphs4[u + 1]
+                end
+            end
+            pt_cur = Rimu.DictVectors.PartitionTable(
+                epoch, pt_cur.num_buckets, pt_cur.m_bits, pt_cur.bucket_shift, owners_next
+            )
+            cur_rank_loads = Rimu.DictVectors.aggregate_rank_loads(owners_next, loads, 4)
+            imb_now = Rimu.DictVectors.compute_imbalance(cur_rank_loads)
+            l2_now = sum((cur_rank_loads .- mean(cur_rank_loads)) .^ 2)
+            @test imb_now ≤ imb_prev + 1e-12
+            @test l2_now < l2_prev
+            imb_prev = imb_now
+            l2_prev = l2_now
+        end
+        @test imb_prev < 0.15
     end
-    
-    # Test basic operations
-    @testset "basic operations" begin
+
+    @testset "PDVec and frozen projector integration" begin
         addr = BoseFS(1,1,1,1,1)
         H = HubbardReal1D(addr)
-        comm = LoadBalancedCommunicator{typeof(addr), Float64}(check_frequency=10)
-        
-        pdvec = PDVec(addr => 1.0; communicator=comm)
-        
-        # Apply Hamiltonian a few times
-        for i in 1:20
-            pdvec = H * pdvec
+
+        for comm_arg in (
+            LoadBalancer(check_frequency=5, load_metric=:walkers),
+            LoadBalancedCommunicator{typeof(addr), Float64}(check_frequency=5, report=true),
+            LoadBalancedCommunicator{typeof(addr), Float64}(
+                check_frequency=5, transport=:pointtopoint, load_metric=:work_time
+            ),
+        )
+            pdvec = PDVec(addr => 1.0; communicator=comm_arg)
+            @test pdvec.communicator isa LoadBalancedCommunicator
+            @test length(pdvec) == 1
+            @test pdvec[addr] == 1.0
+
+            dvec = DVec(addr => 1.0)
+            for _ in 1:12
+                pdvec = H * pdvec
+                dvec = H * dvec
+            end
+
+            @test length(pdvec) == length(dvec)
+            @test norm(pdvec) ≈ norm(dvec)
+
+            fpd = freeze(pdvec)
+            @test length(fpd) == length(dvec)
+            @test walkernumber(fpd) ≈ walkernumber(dvec)
+            @test dot(fpd, pdvec) ≈ norm(dvec, 2)^2
+            @test dot(fpd, dvec) ≈ norm(dvec, 2)^2
         end
-        
-        @test !isempty(pdvec)
-        @test norm(pdvec) > 0
     end
 end

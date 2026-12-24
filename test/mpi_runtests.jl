@@ -48,7 +48,15 @@ end
         if mpi_size() > 1
             K = typeof(addr)
             V = Rimu.DictVectors.NonInitiatorValue{Float64}
-            for communicator in (AllToAll{K,V}(report=true), PointToPoint{K,V}(report=true))
+            for communicator in (
+                AllToAll{K,V}(report=true),
+                PointToPoint{K,V}(report=true),
+                LoadBalancedCommunicator{K,V}(report=true, check_frequency=2, imbalance_threshold=0.02),
+                LoadBalancedCommunicator{K,V}(
+                    report=true, transport=:pointtopoint, check_frequency=2,
+                    imbalance_threshold=0.02, strategy=AgentDiffusiveBalance(),
+                ),
+            )
                 @testset "$(nameof(typeof(communicator)))" begin
                     pv = PDVec(addr => 1.0; communicator)
                     @test pv.communicator isa typeof(communicator)
@@ -106,7 +114,11 @@ end
 
                 K = typeof(addr)
                 V = Rimu.DictVectors.NonInitiatorValue{Float64}
-                for communicator in (AllToAll{K,V}(), PointToPoint{K,V}())
+                for communicator in (
+                    AllToAll{K,V}(),
+                    PointToPoint{K,V}(),
+                    LoadBalancedCommunicator{K,V}(check_frequency=1, imbalance_threshold=0.02),
+                )
                     @testset "$(nameof(typeof(communicator)))" begin
                         # Need to seed here to get the same random vectors on all ranks.
                         Random.seed!(1)
@@ -246,6 +258,156 @@ end
                 end
                 @test real(sum(g2s)) ≈ N^2 rtol=1e-2
                 @test imag(sum(g2s)) ≈ 0 atol=1e-3
+            end
+        end
+    end
+
+    @testset "Active MPI Load Balancing" begin
+        if mpi_size() > 1
+            addr = BoseFS((2, 2, 2, 1, 1, 0, 0))
+            H = HubbardReal1D(addr; u=4.0)
+
+            for (label, strat, transport, metric) in (
+                ("GlobalGreedy + alltoall + walkers", GlobalGreedyBalance(), :alltoall, :walkers),
+                ("AgentDiffusive + pointtopoint + entries", AgentDiffusiveBalance(damping=0.6), :pointtopoint, :entries),
+                ("GlobalGreedy + alltoall + work_time", GlobalGreedyBalance(), :alltoall, :work_time),
+            )
+                @testset "$label" begin
+                    lb = LoadBalancer(
+                        imbalance_threshold=0.05,
+                        check_frequency=2,
+                        buckets_per_rank=32,
+                        load_metric=metric,
+                        strategy=strat,
+                        min_walkers_per_rank=2,
+                    )
+                    K = typeof(addr)
+                    IW = Rimu.DictVectors.NonInitiatorValue{Float64}
+                    comm = LoadBalancedCommunicator{K,IW}(;
+                        load_balancer=lb, transport=transport, report=true
+                    )
+
+                    # Skew the initial partition so rank 0 starts owning almost all virtual
+                    # buckets (creating genuine >7x imbalance across entries, walkers, and CPU work_time).
+                    B = comm.partition.num_buckets
+                    skewed_owners = fill(Int32(0), B)
+                    for r in 1:(mpi_size() - 1)
+                        skewed_owners[B - r + 1] = Int32(r)
+                    end
+                    skewed_pt = Rimu.DictVectors.PartitionTable(
+                        0, B, comm.partition.m_bits, comm.partition.bucket_shift, skewed_owners
+                    )
+                    comm.state.active_partition = skewed_pt
+                    comm.partition = skewed_pt
+
+                    basis_dv = H * (H * DVec(addr => 1.0))
+                    rank0_pairs = [
+                        k => v for (k, v) in pairs(basis_dv)
+                        if Rimu.DictVectors.target_rank_and_segment(skewed_pt, k, 1)[1] == 0
+                    ]
+                    @test length(rank0_pairs) ≥ 8
+
+                    pv = PDVec(rank0_pairs; communicator=comm)
+                    dv = DVec(rank0_pairs)
+
+                    # Snapshot before any rebalancing to test cross-epoch vector reconciliation!
+                    pv_epoch0 = copy(pv)
+                    dv_epoch0 = copy(dv)
+
+                    init_local_len = length(localpart(pv))
+                    init_counts = MPI.Allgather(init_local_len, mpi_comm())
+                    @test init_counts[1] == length(rank0_pairs)
+                    @test all(==(0), init_counts[2:end])
+
+                    wm = PDWorkingMemory(pv)
+                    for step_idx in 1:6
+                        pv = mul!(similar(pv), H, pv, wm)
+                        dv = H * dv
+                    end
+
+                    # Rebalancing must have triggered and distributed entries across all ranks
+                    @test pv.communicator.state.total_rebalances > 0
+                    @test pv.communicator.state.total_migrated_buckets > 0
+                    balanced_counts = MPI.Allgather(length(localpart(pv)), mpi_comm())
+                    @test all(>(0), balanced_counts)
+
+                    # Exact mathematical equivalence & single-owner invariant (no duplicate keys!)
+                    @test sum(balanced_counts) == length(dv)
+                    @test length(pv) == length(dv)
+                    @test norm(pv, 1) ≈ norm(dv, 1)
+                    @test norm(pv, 2) ≈ norm(dv, 2)
+                    @test DVec(copy_to_local!(wm, pv)) ≈ dv
+
+                    # Persistence test: run 1 non-rebalancing step (step 7, since check_frequency=2)
+                    # and verify non-root ranks retain their migrated partition & workload!
+                    epoch_at_6 = pv.communicator.partition.epoch
+                    pv = mul!(similar(pv), H, pv, wm)
+                    dv = H * dv
+                    @test pv.communicator.partition.epoch == epoch_at_6
+                    persisted_counts = MPI.Allgather(length(localpart(pv)), mpi_comm())
+                    @test all(>(0), persisted_counts)
+                    @test sum(persisted_counts) == length(dv)
+                    @test norm(pv, 2) ≈ norm(dv, 2)
+
+                    # Cross-epoch binary linear algebra reconciliation (`pv_epoch0` vs `pv`)
+                    @test pv_epoch0.communicator.partition.epoch == 0
+                    @test dot(pv_epoch0, pv) ≈ dot(dv_epoch0, dv)
+                    @test pv_epoch0.communicator.partition.epoch == pv.communicator.partition.epoch
+                end
+            end
+
+            @testset "Load-balanced FCIQMC energy & observables" begin
+                E0 = -4.628524493494574
+                mpi_seed!(1000_000_000)
+                H_fci = HubbardReal1D(BoseFS((1,1,1,1,1,1,1)); u=6.0)
+                K = typeof(starting_address(H_fci))
+                IW = Rimu.DictVectors.NonInitiatorValue{Float64}
+                comm = LoadBalancedCommunicator{K,IW}(
+                    check_frequency=50, imbalance_threshold=0.08, report=true
+                )
+                dv = PDVec(starting_address(H_fci) => 3.0; style=IsDynamicSemistochastic(), communicator=comm)
+
+                post_step_strategy = (
+                    ProjectedEnergy(H_fci, dv),
+                    SignCoherence(copy(localpart(dv))),
+                    WalkerLoneliness(),
+                    Projector(proj_1=Norm2Projector()),
+                )
+                prob = ProjectorMonteCarloProblem(
+                    H_fci; start_at=dv, post_step_strategy, last_step=5000, random_seed=17
+                )
+                sim = solve(prob)
+                df = DataFrame(sim)
+
+                @test :lb_imbalance ∈ propertynames(df)
+                @test :lb_migrations ∈ propertynames(df)
+
+                Es, σs = mean_and_se(df.shift[2000:end])
+                @test (Es - 3.5σs) < E0 < (Es + 3.5σs)
+                r = ratio_of_means(df.hproj[2000:end], df.vproj[2000:end])
+                p_low, p_high = pquantile(r, [0.0005, 0.9995])
+                @test p_low < E0 < p_high
+                @test all(-1 .≤ df.coherence .≤ 1)
+
+                # Test `load_balancer` keyword directly on ProjectorMonteCarloProblem with AllOverlaps
+                H_ov = HubbardMom1D(BoseFS((0,0,5,0,0)))
+                M = num_modes(starting_address(H_ov))
+                prob_ov = ProjectorMonteCarloProblem(
+                    H_ov;
+                    load_balancer=LoadBalancer(
+                        check_frequency=100, strategy=AgentDiffusiveBalance()
+                    ),
+                    replica_strategy=AllOverlaps(2; operator=ntuple(DensityMatrixDiagonal, M)),
+                    last_step=4000,
+                    random_seed=19,
+                )
+                df_ov = DataFrame(solve(prob_ov))
+                density_sum = sum(1:M) do i
+                    top = df_ov[!, Symbol("r1s1_Op", i, "_r2s1")]
+                    bot = df_ov.r1s1_dot_r2s1
+                    pmean(ratio_of_means(top, bot; skip=2000))
+                end
+                @test density_sum ≈ 5 rtol=2e-2
             end
         end
     end

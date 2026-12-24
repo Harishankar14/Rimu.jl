@@ -195,6 +195,10 @@ function PDVec{K,V,N}(
         else
             comm = NotDistributed()
         end
+    elseif communicator isa LoadBalancer
+        comm = LoadBalancedCommunicator{K,IW}(; n_segments=N, load_balancer=communicator)
+    elseif communicator isa LoadBalancedCommunicator
+        comm = adapt_communicator(communicator, K, IW, N)
     elseif communicator isa Communicator
         comm = communicator
     else
@@ -289,6 +293,7 @@ end
 
 function Base.isequal(l::PDVec, r::PDVec)
     check_compatibility(l, r)
+    reconcile_communicators!(l, r)
     if length(localpart(l)) == length(localpart(r))
         result = Folds.all(zip(l.segments, r.segments)) do (l_seg, r_seg)
             isequal(l_seg, r_seg)
@@ -364,7 +369,10 @@ end
 ### empty(!), similar, copy, etc.
 ###
 function Base.empty(
-    t::PDVec{K,V,N}; style=t.style, initiator=t.initiator, communicator=t.communicator,
+    t::PDVec{K,V,N};
+    style=t.style,
+    initiator=t.initiator,
+    communicator=clone_communicator(t.communicator),
 ) where {K,V,N}
     return PDVec{K,V,N}(; style, initiator, communicator)
 end
@@ -372,14 +380,20 @@ function Base.empty(t::PDVec{K,V}, ::Type{V}; kwargs...) where {K,V}
     return empty(t; kwargs...)
 end
 function Base.empty(
-    t::PDVec{K,<:Any,N}, ::Type{V}; style=default_style(V), kwargs...
+    t::PDVec{K,<:Any,N}, ::Type{V};
+    style=default_style(V),
+    communicator=t.communicator isa LoadBalancedCommunicator ? t.communicator : nothing,
+    kwargs...
 ) where {K,V,N}
-    return PDVec{K,V,N}(; style, kwargs...)
+    return PDVec{K,V,N}(; style, communicator, kwargs...)
 end
 function Base.empty(
-    t::PDVec{<:Any,<:Any,N}, ::Type{K}, ::Type{V}; style=default_style(V), kwargs...
+    t::PDVec{<:Any,<:Any,N}, ::Type{K}, ::Type{V};
+    style=default_style(V),
+    communicator=t.communicator isa LoadBalancedCommunicator ? t.communicator : nothing,
+    kwargs...
 ) where {K,V,N}
-    return PDVec{K,V,N}(; style, kwargs...)
+    return PDVec{K,V,N}(; style, communicator, kwargs...)
 end
 function Base.empty!(t::PDVec)
     Folds.foreach(empty!, t.segments, )
@@ -395,6 +409,7 @@ end
 
 function Base.copyto!(dst::PDVec, src::PDVec)
     check_compatibility(dst, src)
+    sync_overwrite_partition!(dst, src)
     Folds.foreach(dst.segments, src.segments) do d_seg, s_seg
         copy!(d_seg, s_seg)
     end
@@ -641,6 +656,7 @@ function Base.map!(f, dst::PDVec, src::PDVecVals)
     if dst === src.vector
         map!(f, src)
     else
+        sync_overwrite_partition!(dst, src.vector)
         Folds.foreach(dst.segments, src.vector.segments) do d, s
             empty!(d)
             for (k, v) in s
@@ -690,6 +706,7 @@ function Base.filter!(f, dst::PDVec, src::PDVecIterator)
     if dst === src.vector
         return filter!(f, src::PDVecIterator)
     end
+    sync_overwrite_partition!(dst, src.vector)
     Folds.foreach(dst.segments, src.vector.segments) do d, s
         empty!(d)
         for ((k, v), x) in zip(s, src.selector(s))
@@ -754,6 +771,11 @@ end
 
 function VectorInterface.add!(dst::PDVec, src::PDVec, α::Number=true, β::Number=true)
     check_compatibility(dst, src)
+    if iszero(β)
+        sync_overwrite_partition!(dst, src)
+    else
+        reconcile_communicators!(dst, src)
+    end
     Folds.foreach(dst.segments, src.segments) do d, s
         dict_add!(d, s, α, β)
     end
@@ -765,6 +787,7 @@ function VectorInterface.inner(l::PDVec, r::PDVec)
     if l === r
         return sum(abs2, values(l); init=zero(scalartype(l)))
     else
+        reconcile_communicators!(l, r)
         T = promote_type(valtype(l), valtype(r))
         l_segs = l.segments
         r_segs = r.segments
@@ -921,6 +944,9 @@ Base.eltype(::FrozenPDVec{K,V}) where {K,V} = Pair{K,V}
 Base.pairs(fd::FrozenPDVec) = Iterators.flatten(fd.segments)
 
 function freeze(dv::PDVec{K,V,N}) where {K,V,N}
+    if dv.communicator isa LoadBalancedCommunicator
+        return LoadBalancedFrozenPDVec{K,V}(gather_all_pairs(dv))
+    end
     return FrozenPDVec{K,V,N}(map(collect, dv.segments))
 end
 

@@ -76,6 +76,16 @@ Rimu.DictVectors.NonInitiator
 Rimu.DictVectors.NonInitiatorValue
 ```
 
+## MPI load balancing
+
+```@docs
+LoadBalancer
+LoadBalancedCommunicator
+LoadBalancingStrategy
+GlobalGreedyBalance
+AgentDiffusiveBalance
+```
+
 ## `PDVec` internals
 
 Note that the following functions and types are not part of the public API and may change at any time.
@@ -92,6 +102,14 @@ Pages = ["pdworkingmemory.jl"]
 ```@autodocs
 Modules = [DictVectors]
 Pages = ["communicators.jl"]
+```
+
+### Load balancing internals
+
+```@autodocs
+Modules = [DictVectors]
+Pages = ["LoadBalancer.jl"]
+Public = false
 ```
 
 ## Index

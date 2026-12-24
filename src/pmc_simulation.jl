@@ -30,11 +30,35 @@ mutable struct PMCSimulation
     elapsed_time::Float64
 end
 
+function _apply_load_balancer(v::AbstractDVec{K,V}, lb::Union{Nothing,LoadBalancer}) where {K,V}
+    isnothing(lb) && return v
+    if v isa PDVec
+        v.communicator isa LoadBalancedCommunicator && return v
+        N = DictVectors.num_segments(v)
+        out = PDVec{K,V,N}(; style=v.style, initiator=v.initiator, communicator=lb)
+        for (k, val) in pairs(localpart(v))
+            out[k] = val
+        end
+        # Note: `out[k] = val` drops keys non-local under `lb`; gather if distributed.
+        if DictVectors.is_distributed(v.communicator) && mpi_size(v.communicator) > 1
+            empty!(out)
+            all_ps = DictVectors.gather_all_pairs(v)
+            for (k, val) in all_ps
+                out[k] = val
+            end
+        end
+        return out
+    else
+        irule = v isa InitiatorDVec ? v.initiator : NonInitiator()
+        return PDVec(v; style=StochasticStyle(v), initiator=irule, communicator=lb)
+    end
+end
+
 # We don't technically require AbstractFockAddress, so the default case assumes start_at is
 # an address.
 function _set_up_starting_vectors(
     hamiltonian, start_at::Any, n_replicas, n_spectral,
-    style, initiator, threading, copy_vectors, minimum_size,
+    style, initiator, threading, copy_vectors, minimum_size, load_balancer=nothing,
 )
     if n_spectral > 1
         basis = build_basis(hamiltonian, start_at; minimum_size)
@@ -42,7 +66,12 @@ function _set_up_starting_vectors(
             hamiltonian, basis; filter=Returns(false), sizelim=Inf
         )
         vecs = eigvecs(Matrix(trunc))
-        if threading
+        if !isnothing(load_balancer)
+            eigs = [
+                PDVec(zip(basis, 10*vecs[:,i]); style, initiator, communicator=load_balancer)
+                for i in 1:n_spectral
+            ]
+        elseif threading
             eigs = [PDVec(zip(basis, 10*vecs[:,i]); style, initiator) for i in 1:n_spectral]
         else
             if initiator == NonInitiator()
@@ -55,72 +84,84 @@ function _set_up_starting_vectors(
         return SMatrix{n_replicas, n_spectral}(mat)
     else
         return SMatrix{n_replicas, n_spectral}(
-            default_starting_vector(start_at; style, initiator, threading)
+            default_starting_vector(
+                start_at; style, initiator, threading, communicator=load_balancer
+            )
             for _ in 1:n_replicas
         )
     end
 end
 function _set_up_starting_vectors(
     hamiltonian, start_at::AbstractDVec, n_replicas, n_spectral,
-    style, initiator, threading, copy_vectors, minimum_size,
+    style, initiator, threading, copy_vectors, minimum_size, load_balancer=nothing,
 )
     if n_spectral > 1
         throw(ArgumentError("`n_spectral=$(n_spectral)` but only one starting vector was given. Provide $(n_spectral) vectors or a single address."))
-    elseif n_replicas == 1 && !copy_vectors
-        return SMatrix{n_replicas, 1}(start_at)
+    end
+    base_v = _apply_load_balancer(start_at, load_balancer)
+    if n_replicas == 1 && !copy_vectors && base_v === start_at
+        return SMatrix{n_replicas, 1}(base_v)
     else
-        return SMatrix{n_replicas, 1}(deepcopy(start_at) for _ in 1:n_replicas)
+        return SMatrix{n_replicas, 1}(deepcopy(base_v) for _ in 1:n_replicas)
     end
 end
 function _set_up_starting_vectors(
     hamiltonian, start_at::AbstractVector, n_replicas, n_spectral,
-    style, initiator, threading, copy_vectors, minimum_size,
+    style, initiator, threading, copy_vectors, minimum_size, load_balancer=nothing,
 )
     if length(start_at) ≠ n_replicas * n_spectral || n_replicas ≠ 1 && n_spectral ≠ 1
         throw(ArgumentError("$(length(start_at)) addresses given for `(n_replicas, n_spectral) = $((n_replicas, n_spectral))`"))
     else
         return SMatrix{n_replicas, n_spectral}(
-            default_starting_vector(sa; style, initiator, threading) for sa in start_at
+            default_starting_vector(
+                sa; style, initiator, threading, communicator=load_balancer
+            )
+            for sa in start_at
         )
     end
 end
 function _set_up_starting_vectors(
     hamiltonian, start_at::AbstractVector{<:AbstractDVec}, n_replicas, n_spectral,
-    style, initiator, threading, copy_vectors, minimum_size,
+    style, initiator, threading, copy_vectors, minimum_size, load_balancer=nothing,
 )
     if length(start_at) ≠ n_replicas * n_spectral || n_replicas ≠ 1 && n_spectral ≠ 1
         throw(ArgumentError("$(length(start_at)) vectors given for `(n_replicas, n_spectral) = $((n_replicas, n_spectral))`"))
     else
+        converted = [_apply_load_balancer(v, load_balancer) for v in start_at]
         if copy_vectors
-            return SMatrix{n_replicas, n_spectral}(deepcopy(v) for v in start_at)
+            return SMatrix{n_replicas, n_spectral}(deepcopy(v) for v in converted)
         else
-            return SMatrix{n_replicas, n_spectral}(v for v in start_at)
+            return SMatrix{n_replicas, n_spectral}(v for v in converted)
         end
     end
 end
 function _set_up_starting_vectors(
     hamiltonian, start_at::AbstractMatrix, n_replicas, n_spectral,
-    style, initiator, threading, copy_vectors, minimum_size,
+    style, initiator, threading, copy_vectors, minimum_size, load_balancer=nothing,
 )
     if size(start_at) ≠ (n_replicas, n_spectral)
         throw(ArgumentError("Array of $(size(start_at)) addresses given for `(n_replicas, n_spectral) = $((n_replicas, n_spectral))`"))
     else
         return SMatrix{n_replicas, n_spectral}(
-            default_starting_vector(sa; style, initiator, threading) for sa in start_at
+            default_starting_vector(
+                sa; style, initiator, threading, communicator=load_balancer
+            )
+            for sa in start_at
         )
     end
 end
 function _set_up_starting_vectors(
     hamiltonian, start_at::AbstractMatrix{<:AbstractDVec}, n_replicas, n_spectral,
-    style, initiator, threading, copy_vectors, minimum_size,
+    style, initiator, threading, copy_vectors, minimum_size, load_balancer=nothing,
 )
     if size(start_at) ≠ (n_replicas, n_spectral)
         throw(ArgumentError("The size of `start_at` $(size(start_at)) does not match `(n_replicas, n_spectral) = $((n_replicas, n_spectral))`"))
     end
+    converted = map(v -> _apply_load_balancer(v, load_balancer), start_at)
     if copy_vectors
-        return SMatrix{n_replicas, n_spectral}(deepcopy(v) for v in start_at)
+        return SMatrix{n_replicas, n_spectral}(deepcopy(v) for v in converted)
     else
-        return SMatrix{n_replicas, n_spectral}(start_at)
+        return SMatrix{n_replicas, n_spectral}(converted)
     end
 end
 
@@ -129,7 +170,8 @@ function PMCSimulation(problem::ProjectorMonteCarloProblem; copy_vectors=true)
     @unpack algorithm, hamiltonian, start_at, style, threading, simulation_plan,
         replica_strategy, initial_shift_parameters,
         reporting_strategy, post_step_strategy,
-        max_length, metadata, initiator, random_seed, spectral_strategy, minimum_size = problem
+        max_length, metadata, initiator, random_seed, spectral_strategy,
+        minimum_size, load_balancer = problem
 
     reporting_strategy = refine_reporting_strategy(reporting_strategy)
 
@@ -145,7 +187,7 @@ function PMCSimulation(problem::ProjectorMonteCarloProblem; copy_vectors=true)
     start_at = isnothing(start_at) ? starting_address(hamiltonian) : start_at
     vectors = _set_up_starting_vectors(
         hamiltonian, start_at, n_replicas, n_spectral, style, initiator,
-        threading, copy_vectors, minimum_size
+        threading, copy_vectors, minimum_size, load_balancer
     )
     @assert vectors isa SMatrix{n_replicas, n_spectral}
 

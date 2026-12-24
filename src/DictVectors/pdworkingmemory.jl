@@ -5,21 +5,26 @@ A column in [`PDWorkingMemory`](@ref). Supports `getindex`, [`deposit!`](@ref) a
 [`StochasticStyle`](@ref) and acts as a target for spawning. Can be used as a target in a
 three-way dot-product.
 """
-struct PDWorkingMemoryColumn{K,V,W<:AbstractInitiatorValue{V},I<:InitiatorRule,S,N}
+struct PDWorkingMemoryColumn{K,V,W<:AbstractInitiatorValue{V},I<:InitiatorRule,S,N,C<:Communicator}
     segments::NTuple{N,Dict{K,W}}
     initiator::I
     style::S
+    communicator::C
+    n_local::Int
 end
 function PDWorkingMemoryColumn(t::PDVec{K,V}, style=t.style) where {K,V}
-    n = total_num_segments(t.communicator, num_segments(t))
+    n_local = num_segments(t)
+    n = total_num_segments(t.communicator, n_local)
     W = initiator_valtype(t.initiator, V)
 
     segments = ntuple(_ -> Dict{K,W}(), n)
-    return PDWorkingMemoryColumn(segments, t.initiator, style)
+    return PDWorkingMemoryColumn(
+        segments, t.initiator, style, clone_communicator(t.communicator), n_local
+    )
 end
 
 function deposit!(c::PDWorkingMemoryColumn{K,V,W}, k::K, val, parent::Pair{K}) where {K,V,W}
-    segment_id = fastrange_hash(k, num_segments(c))
+    segment_id = target_row(c.communicator, k, num_segments(c), c.n_local)
     segment = c.segments[segment_id]
     new_val = get(segment, k, zero(W)) + to_initiator_value(c.initiator, k, V(val), parent)
     if iszero(new_val)
@@ -31,7 +36,7 @@ function deposit!(c::PDWorkingMemoryColumn{K,V,W}, k::K, val, parent::Pair{K}) w
 end
 
 function Base.getindex(c::PDWorkingMemoryColumn{K,V,W}, k::K) where {K,V,W}
-    segment_id = fastrange_hash(k, num_segments(c))
+    segment_id = target_row(c.communicator, k, num_segments(c), c.n_local)
     segment = c.segments[segment_id]
     return convert(V, get(segment, k, zero(W)))
 end
@@ -92,7 +97,7 @@ struct PDWorkingMemory{
     C<:Communicator,
     N,
 }
-    columns::Vector{PDWorkingMemoryColumn{K,V,W,I,S,N}}
+    columns::Vector{PDWorkingMemoryColumn{K,V,W,I,S,N,C}}
     style::S
     initiator::I
     communicator::C
@@ -105,7 +110,7 @@ function PDWorkingMemory(t::PDVec{K,V,S,D,I}; style=t.style) where {K,V,S,D,I}
     columns = [PDWorkingMemoryColumn(t, style) for _ in 1:num_segments(t)]
 
     W = initiator_valtype(t.initiator, V)
-    return PDWorkingMemory(columns, style, t.initiator, t.communicator)
+    return PDWorkingMemory(columns, style, t.initiator, clone_communicator(t.communicator))
 end
 
 function Base.show(io::IO, w::PDWorkingMemory{K,V}) where {K,V}
@@ -209,6 +214,7 @@ function perform_spawns!(w::PDWorkingMemory, t::PDVec, ham, boost)
     if num_columns(w) ≠ num_segments(t)
         error("working memory incompatible with vector")
     end
+    sync_working_memory_partition!(w)
     stat_names, init_stats = step_stats(w.style)
     stats = Folds.sum(zip(w.columns, t.segments); init=init_stats) do (column, segment)
         _spawn_column!(ham, column, segment, boost)
@@ -267,6 +273,7 @@ function move_and_compress!(compression::CompressionStrategy, dst::PDVec, src::P
             (from_initiator_value(src.initiator, v) for (k, v) in pairs(src_seg)),
         )
     end
+    sync_target_partition!(dst, src)
     return dst, stat_names, stats
 end
 
@@ -296,8 +303,16 @@ function Interfaces.apply_operator!(
     compression::CompressionStrategy, working_memory::PDWorkingMemory,
     target::PDVec, source::PDVec, ham, boost=1,
 )
-    stat_names, stats = perform_spawns!(working_memory, source, ham, boost)
-    collect_local!(working_memory)
+    if working_memory.communicator isa LoadBalancedCommunicator &&
+       working_memory.communicator.state.load_balancer.load_metric === :work_time
+        t0 = time_ns()
+        stat_names, stats = perform_spawns!(working_memory, source, ham, boost)
+        collect_local!(working_memory)
+        record_work_time!(working_memory.communicator, (time_ns() - t0) * 1e-9)
+    else
+        stat_names, stats = perform_spawns!(working_memory, source, ham, boost)
+        collect_local!(working_memory)
+    end
     sync_stat_names, sync_stats = synchronize_remote!(working_memory)
     target, comp_stat_names, comp_stats = move_and_compress!(compression, target, working_memory)
 

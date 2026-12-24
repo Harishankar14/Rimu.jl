@@ -82,7 +82,10 @@ function __init__()
     smart_logger()
 
     # Initialise the MPI library once at runtime.
-    MPI.Initialized() || MPI.Init(threadlevel=:funneled)
+    # so child processes spawned under mpiexec do not deadlock on PMI_SIZE > 1
+    if ccall(:jl_generating_output, Cint, ()) == 0
+        MPI.Initialized() || MPI.Init(threadlevel=:funneled)
+    end
 end
 
 include("strategies_and_params/poststepstrategy.jl")

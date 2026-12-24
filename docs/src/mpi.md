@@ -85,3 +85,38 @@ Similar to the previous example, `len` is calculated first and not within the bo
 ```julia
 scale!(pdvec, 1 / length(pdvec))
 ```
+
+## Active load balancing for multi-node calculations
+
+By default, [`PDVec`](@ref Main.DictVectors.PDVec) distributes configurations passively across
+MPI ranks via static hashing. For large multi-node calculations—or Hamiltonians where heavy
+configurations (such as the Hartree–Fock determinant and low excitations in semistochastic
+FCIQMC) concentrate work on a subset of ranks—active load balancing can be enabled with
+[`LoadBalancer`](@ref) or [`LoadBalancedCommunicator`](@ref):
+
+```julia
+# Enable active load balancing directly in ProjectorMonteCarloProblem:
+problem = ProjectorMonteCarloProblem(
+    hamiltonian;
+    target_walkers = 100_000,
+    last_step = 10_000,
+    load_balancer = LoadBalancer(
+        imbalance_threshold = 0.08,
+        check_frequency = 100,
+        load_metric = :walkers,          # or :entries, :work_time
+        strategy = GlobalGreedyBalance(), # or AgentDiffusiveBalance()
+    ),
+)
+
+# Or construct a load-balanced PDVec explicitly (with optional telemetry reporting):
+dv = PDVec(
+    starting_address(hamiltonian) => 10.0;
+    communicator = LoadBalancer(check_frequency = 50),
+)
+```
+
+Available [`LoadBalancingStrategy`](@ref) options include [`GlobalGreedyBalance`](@ref)
+(min-migration global bucket reassignment prioritizing intra-node shared-memory peers) and
+[`AgentDiffusiveBalance`](@ref) (decentralized neighborhood diffusion over a logarithmic-degree
+topology-aware agent graph).
+

@@ -5,6 +5,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+* Active MPI load balancing for `PDVec` and `ProjectorMonteCarloProblem` via `LoadBalancer`, `LoadBalancedCommunicator`, `GlobalGreedyBalance`, and `AgentDiffusiveBalance` (plus `load_balancer` keyword in `ProjectorMonteCarloProblem`). ([#361])
+
 ## Version [v0.18.3] - 2026-11-13
 
 ### Added
@@ -100,6 +103,7 @@ Types of changes (based on [Keep a Changelog](https://keepachangelog.com/en/1.1.
 [v0.18.3]: https://github.com/RimuQMC/Rimu.jl/releases/tag/v0.18.3
 [#353]: https://github.com/RimuQMC/Rimu.jl/issues/353
 [#355]: https://github.com/RimuQMC/Rimu.jl/issues/355
+[#361]: https://github.com/RimuQMC/Rimu.jl/issues/361
 [#393]: https://github.com/RimuQMC/Rimu.jl/issues/393
 [#394]: https://github.com/RimuQMC/Rimu.jl/issues/394
 [#395]: https://github.com/RimuQMC/Rimu.jl/issues/395

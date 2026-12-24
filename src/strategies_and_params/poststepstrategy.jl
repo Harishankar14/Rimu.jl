@@ -140,7 +140,39 @@ struct SignCoherence{R} <: PostStepStrategy
     name::Symbol
     reference::R
 end
-SignCoherence(ref; name=:coherence) = SignCoherence(name, ref)
+function _pairs_to_dvec(::Type{K}, ::Type{V}, ps) where {K,V}
+    d = Dict{K,V}()
+    sizehint!(d, length(ps))
+    for (k, v) in ps
+        iszero(v) || (d[k] = v)
+    end
+    return DVec(d)
+end
+
+function _normalize_coherence_ref(ref::PDVec{K,V}) where {K,V}
+    c = ref.communicator
+    if c isa LoadBalancedCommunicator
+        return _pairs_to_dvec(K, V, DictVectors.gather_all_pairs(ref))
+    elseif c isa DictVectors.LocalPart && c.communicator isa LoadBalancedCommunicator
+        inner_c = c.communicator
+        local_ps = Pair{K,V}[]
+        for seg in ref.segments
+            append!(local_ps, pairs(seg))
+        end
+        if DictVectors.is_distributed(inner_c) && mpi_size(inner_c) > 1
+            buf_src = DictVectors.NestedSegmentedBuffer{Pair{K,V}}(1)
+            buf_dst = DictVectors.NestedSegmentedBuffer{Pair{K,V}}(1)
+            DictVectors.append_collections!(buf_src, (local_ps,))
+            DictVectors.mpi_exchange_allgather!(buf_src, buf_dst, mpi_comm(inner_c))
+            return _pairs_to_dvec(K, V, buf_dst.buffer)
+        end
+        return _pairs_to_dvec(K, V, local_ps)
+    end
+    return ref
+end
+_normalize_coherence_ref(ref) = ref
+
+SignCoherence(ref; name=:coherence) = SignCoherence(name, _normalize_coherence_ref(ref))
 
 function post_step_action(sc::SignCoherence, single_state, _)
     vector = single_state.v

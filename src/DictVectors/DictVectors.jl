@@ -23,7 +23,7 @@ using ..Interfaces: Interfaces, AbstractDVec, AdjointUnknown,
     diagonal_element, offdiagonals, step_stats, AbstractHamiltonian, AbstractOperator,
     AbstractObservable, dot_from_right, operator_column
 using ..StochasticStyles: StochasticStyles, IsDeterministic
-using Statistics: Statistics, mean, std
+using Statistics: Statistics, mean
 import ..Interfaces: deposit!, storage, StochasticStyle, default_style, freeze, localpart,
     working_memory, sum_mutating!
 
@@ -33,7 +33,8 @@ export DVec, InitiatorDVec, PDVec
 export InitiatorRule, Initiator, SimpleInitiator, NonInitiator, CoherentInitiator
 
 export AbstractProjector, NormProjector, Norm2Projector, UniformProjector, Norm1ProjectorPPop
-export LoadBalancedCommunicator, LoadBalancer
+export LoadBalancingStrategy, GlobalGreedyBalance, AgentDiffusiveBalance
+export LoadBalancer, LoadBalancedCommunicator
 
 
 # The idea is to do linear algebra with data structures that are not

@@ -649,3 +649,27 @@ end
     res_coherent = mean(df.shift[300:end]) # -5.636368431774439
     @test res_coherent ≈ res_initiator
 end
+
+@testset "load_balancer keyword" begin
+    h = HubbardReal1D(BoseFS(1, 2, 1))
+    @test_throws ArgumentError ProjectorMonteCarloProblem(h; load_balancer=:invalid)
+
+    p_bool = ProjectorMonteCarloProblem(
+        h; load_balancer=true, target_walkers=100, last_step=50, random_seed=11
+    )
+    @test p_bool.load_balancer isa LoadBalancer
+    @test occursin("load_balancer =", sprint(show, p_bool))
+    sim_bool = solve(p_bool)
+    @test sim_bool.success == true
+    @test state_vectors(sim_bool)[1].communicator isa LoadBalancedCommunicator
+
+    # Excited states + replicas with custom LoadBalancer
+    lb = LoadBalancer(check_frequency=10, strategy=AgentDiffusiveBalance())
+    p_spec = ProjectorMonteCarloProblem(
+        h; load_balancer=lb, n_spectral=2, n_replicas=2,
+        replica_strategy=AllOverlaps(2), target_walkers=80, last_step=40, random_seed=13
+    )
+    sim_spec = solve(p_spec)
+    @test sim_spec.success == true
+    @test all(v -> v.communicator isa LoadBalancedCommunicator, state_vectors(sim_spec))
+end

@@ -80,6 +80,8 @@ function target_segment(c::Communicator, k, num_segments)
     return result, 1 ≤ result ≤ num_segments
 end
 
+@inline target_row(::Communicator, k, nrows::Int, ::Int) = fastrange_hash(k, nrows)
+
 """
     mpi_rank(::Communicator) -> Int
 
@@ -156,9 +158,8 @@ end
 merge_remote_reductions(::LocalPart, _, x) = x
 
 function target_segment(c::LocalPart, k, num_segments)
-    total_segments = num_segments * mpi_size(c)
-    result = fastrange_hash(k, total_segments) - mpi_rank(c) * num_segments
-    if 1 ≤ result ≤ num_segments
+    result, is_local = target_segment(c.communicator, k, num_segments)
+    if is_local
         return result, true
     else
         throw(CommunicatorError("attempted to access non-local key $k"))
